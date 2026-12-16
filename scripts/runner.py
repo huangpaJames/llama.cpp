@@ -15,8 +15,8 @@ SHA = "061b54daade076b5d3362dac252678d17da8c68f07560be70818cace6590cb1a"
 COMMIT = "96ffc6887ffc1661383339799b5ec9133230cc09"
 
 
-def commands(exe, model, backend):
-    common = [str(exe), "-m", str(model), "-ngl", "99" if backend == "CUDA" else "0",
+def commands(exe, model, backend, *, ngl=99):
+    common = [str(exe), "-m", str(model), "-ngl", str(ngl) if backend == "CUDA" else "0",
               "-t", "4", "-b", "512", "-ub", "512"]
     if backend == "CUDA":
         common.append("-v")
@@ -37,7 +37,7 @@ def check_offload(log):
             "cuda_model_mib": [float(mib) for dev, mib in buffers if dev == "0"]}
 
 
-def metrics(split, pg, backend):
+def metrics(split, pg, backend, *, ngl=99):
     if len(split) != 2 or len(pg) != 1:
         raise ValueError("Expected two split records and one PG")
     rows = {(r["n_prompt"], r["n_gen"]): r for r in split}
@@ -53,7 +53,7 @@ def metrics(split, pg, backend):
                 backend == "CUDA" and not r.get("gpu_info")):
             raise ValueError("Wrong backend")
         config = [r[k] for k in ("n_threads", "n_gpu_layers", "n_batch", "n_ubatch", "n_depth")]
-        if config != [4, 99 if backend == "CUDA" else 0, 512, 512, 0]:
+        if config != [4, ngl if backend == "CUDA" else 0, 512, 512, 0]:
             raise ValueError(f"Unexpected config {config}")
         for key in ("samples_ns", "samples_ts"):
             if len(r[key]) != 5 or not all(math.isfinite(x) and x > 0 for x in r[key]):
@@ -98,7 +98,7 @@ def monitor(raw, row):
         pass
 
 
-def run(data, run_id, backend, exe, model):
+def run(data, run_id, backend, exe, model, *, ngl=99, sampler=monitor, verify=None):
     if not re.fullmatch(r"A01-[0-9]+", run_id):
         raise ValueError("Use A01-001 etc.")
     fields = (data / "templates/performance.csv").read_text(encoding="utf-8-sig").strip().split(",")
@@ -114,7 +114,7 @@ def run(data, run_id, backend, exe, model):
     row = dict(run_id=run_id, phase="pilot", owner="A", device_id="A01", experiment="A1",
                role="baseline" if backend == "CPU" else "candidate", quant="Q8_0",
                backend=backend, prompt_tokens=512, gen_tokens=128, reps=5, status="error")
-    cmds = list(commands(exe, model, backend))
+    cmds = list(commands(exe, model, backend, ngl=ngl))
     (raw / "commands.json").write_text(json.dumps(cmds, indent=2), encoding="utf-8")
     try:
         with model.open("rb") as f:
@@ -122,7 +122,7 @@ def run(data, run_id, backend, exe, model):
         if row["model_sha256"] != SHA:
             raise ValueError("Official Q8 SHA256 mismatch")
         records = []
-        with monitor(raw, row):
+        with sampler(raw, row):
             for name, cmd in zip(("split", "pg"), cmds):
                 path = raw / (name + ".json")
                 with path.open("wb") as out, path.with_suffix(".log").open("wb") as log:
@@ -131,7 +131,9 @@ def run(data, run_id, backend, exe, model):
                     info = check_offload(path.with_suffix(".log").read_text(encoding="utf-8", errors="replace"))
                     (raw / (name + "-offload.json")).write_text(json.dumps(info, indent=2))
                 records.append(json.loads(path.read_bytes()))
-        row.update(metrics(*records, backend))
+        if verify is not None:
+            verify(raw, records, ngl)
+        row.update(metrics(*records, backend, ngl=ngl))
         row["status"] = "ok"
     except Exception as exc:
         (raw / "runner.log").write_text(repr(exc), encoding="utf-8")
