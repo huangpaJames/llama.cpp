@@ -1,0 +1,4 @@
+"quant","filename","model_sha256","size_mib","source_revision"
+"Q4_K_M","q4.gguf","abfba545b9650358bf1ebce47530ad4b5bbb58a9acdb027beee9d8b79d6542f1","1223.035217","70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+"F16","f16.gguf","8642649953415f27f101ca0e68a54dadbd56b110ac7d9e3ad76dd069966bc4ab","3881.148773","70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
+"Q8_0","q8.gguf","cb9aac76715a2c16e8d660d5e744ed846d34592fa4ea95ee822b4d47448a8223","2064.748108","70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"
