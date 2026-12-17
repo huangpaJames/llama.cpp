@@ -45,6 +45,7 @@ def metrics(split, pg, backend, *, ngl=99):
     both = pg[0]
     if (both["n_prompt"], both["n_gen"]) != (512, 128):
         raise ValueError("Missing measured PG")
+    default_config = None
     for r in (pp, tg, both):
         commit = r["build_commit"]
         if len(commit) < 7 or not COMMIT.startswith(commit):
@@ -53,7 +54,12 @@ def metrics(split, pg, backend, *, ngl=99):
                 backend == "CUDA" and not r.get("gpu_info")):
             raise ValueError("Wrong backend")
         config = [r[k] for k in ("n_threads", "n_gpu_layers", "n_batch", "n_ubatch", "n_depth")]
-        if config != [4, ngl if backend == "CUDA" else 0, 512, 512, 0]:
+        if ngl is None:
+            if default_config is None:
+                default_config = config
+            if config != default_config or config[-1] != 0 or min(config[0], config[2], config[3]) <= 0:
+                raise ValueError("Inconsistent default config")
+        elif config != [4, ngl if backend == "CUDA" else 0, 512, 512, 0]:
             raise ValueError(f"Unexpected config {config}")
         for key in ("samples_ns", "samples_ts"):
             if len(r[key]) != 5 or not all(math.isfinite(x) and x > 0 for x in r[key]):
