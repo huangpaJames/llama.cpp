@@ -1,3 +1,7 @@
+> **课程设计：Qwen3-1.7B 量化与推理优化** | [课程验收与复现入口](COURSE.md) | [资料仓库](https://github.com/huangpaJames/qwen3-course-data/tree/main)
+>
+> 下方保留 llama.cpp 原项目 README。
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
