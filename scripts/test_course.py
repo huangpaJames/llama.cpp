@@ -148,3 +148,48 @@ class TestLive(unittest.TestCase):
             picks=c.live(a,plan,{})
             self.assertEqual((len(picks["rows"]),picks["wins"]),(10,5))
             self.assertRaises(ValueError,c.live,a,plan,{})
+
+import unittest.mock
+
+class TestCPU(unittest.TestCase):
+    def rows(self):
+        return [dict(config=k,ms=t,mib=None,params=dict(n_threads=h))
+                for k,t,h in [("default",110,8),("threads4",100,4)]]
+
+    def test_no_nvidia(self):
+        with unittest.mock.patch.object(c.subprocess,"check_output",side_effect=AssertionError):
+            self.assertNotIn("gpu",c.probe(True))
+
+    def test_unsupported_quality(self):
+        a=SimpleNamespace(accept_supplement=False)
+        self.assertRaises(ValueError,c.cpu_plan,a,{},None,None,None,{})
+
+    def test_cpu_screen(self):
+        self.assertEqual(c.cpu_screen(self.rows())[0],"threads4")
+
+    def test_cpu_default_is_four(self):
+        rows=self.rows()
+        rows[0]["params"]["n_threads"]=4
+        self.assertEqual(c.cpu_screen(rows)[0],"default")
+
+    def test_missing_default(self):
+        self.assertRaises(ValueError,c.cpu_screen,self.rows()[1:])
+
+    def test_memory_not_zero(self):
+        rows=self.rows()
+        rows[0]["mib"]=0
+        self.assertRaises(ValueError,c.cpu_screen,rows)
+
+    def test_cpu_pairs(self):
+        rows=[self.rows()[int(x=="B")] for x in "ABBAABBAAB"]
+        self.assertEqual(c.paired(rows,"threads4",None,True)["wins"],5)
+        rows[1]["ms"]=180
+        self.assertEqual(c.paired(rows,"threads4",None,True)["choice"],"default")
+
+    def test_cpu_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe=Path(tmp)/"llama-bench.exe"
+            exe.write_bytes(b"fake")
+            a=SimpleNamespace(accept_supplement=True,prompt=64,gen=8,candidate="threads4",cpu_pin=None)
+            self.assertRaises(ValueError,c.cpu_plan,a,{},exe,None,None,{})
+

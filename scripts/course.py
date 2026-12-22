@@ -53,7 +53,7 @@ def check_tree(root, pin):
     require(h.hexdigest() == pin, f"{root.name}: missing or modified evidence, check line endings")
 
 
-def probe():
+def probe(cpu_only=False):
     info = dict(cpu=platform.processor() or platform.machine(), logical=os.cpu_count(),
                 ram_mib=None, gpu=[], system=platform.system())
     if os.name == "nt":
@@ -68,6 +68,9 @@ def probe():
             info["cpu"] = winreg.QueryValueEx(k, "ProcessorNameString")[0].strip()
     elif "SC_PHYS_PAGES" in os.sysconf_names:
         info["ram_mib"] = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2**20
+    if cpu_only:
+        info.pop('gpu')
+        return info
     fields = "name,driver_version,compute_cap,memory.total,memory.free,utilization.gpu"
     try:
         text = subprocess.check_output(["nvidia-smi", "--query-gpu=" + fields,
@@ -261,21 +264,104 @@ def validate_knob(row, default):
     require(row["params"] == expected, "unexpected resolved parameters")
 
 
-def paired(rows, candidate, budget):
+def paired(rows, candidate, budget, cpu=False):
     require(len(rows) == 10 and [r["config"] for r in rows] ==
             ["default" if x == "A" else candidate for x in "ABBAABBAAB"], "pair order")
     x, y = [[r["ms"] for r in rows if r["config"] == k] for k in ("default", candidate)]
-    require(all(0 < r["ms"] < math.inf and 0 < r["mib"] < math.inf for r in rows), "bad pair")
+    require(all(0 < r["ms"] < math.inf and (r["mib"] is None if cpu else 0 < r["mib"] < math.inf) for r in rows), "bad pair")
     ratio = statistics.mean(x)/statistics.mean(y)
     wins = sum(a > b for a, b in zip(x,y))
     choice = candidate if ratio >= 1.01 and wins >= 4 else "default"
     reason = "paired pass" if choice == candidate else "failed ratio or wins"
-    if any(r["mib"] >= budget for r in rows):
+    if not cpu and any(r["mib"] >= budget for r in rows):
         choice = "none" if any(r["mib"] >= budget and r["config"] == "default" for r in rows) else "default"
         reason = "paired memory limit"
     return dict(choice=choice, reason=reason, ratio=ratio, wins=wins,
                 default_minus_candidate_ms=[a-b for a,b in zip(x,y)],
                 means=[statistics.mean(x),statistics.mean(y)], sd=[statistics.stdev(x),statistics.stdev(y)])
+
+
+CPU_PIN = "0857731dbfd7c1019e8317ea7609d252225720e31dba93193c6f2974103cd8e4"
+
+
+def cpu_plan(a, out, exe, model, code, modules):
+    require(a.accept_supplement, "no CPU quality evaluation: explicitly accept A supplement proxy or abstain")
+    require(min(a.prompt, a.gen) > 0 and a.candidate in ("threads4", "both"), "CPU supports threads4 only")
+    files = sorted([exe, *exe.parent.glob("*.dll")], key=lambda p:p.name.lower())
+    pins = {p.name.lower():digest(p) for p in files}
+    package = hashlib.sha256(b"".join(k.encode()+b"\0"+bytes.fromhex(v) for k,v in pins.items())).hexdigest()
+    require(package == (a.cpu_pin or CPU_PIN), "CPU package not trusted")
+    require(digest(model) == out["model_sha256"], "model mismatch")
+    sweep = code/"sweep_cpu.py"
+    require(digest(sweep) == "74c7fda67430f2f21eb2a0618f642a240324f67da6c37dd68c5b9ae8d6798519", "C parser mismatch")
+    import sys
+    sys.path.insert(0,str(code))
+    try:
+        helpers = dict(parse=runpy.run_path(str(sweep))["parse"], predict=modules["predict.py"]["predict_time"])
+    finally:
+        sys.path.pop(0)
+    base = [str(exe), "-m", model.name, "-p", str(a.prompt), "-n", str(a.gen),
+            "-pg", f"{a.prompt},{a.gen}", "-r", "5", "-o", "json"]
+    out.update(backend="CPU", strict_budget_mib=None, binary_sha256=pins, package=package,
+               cwd=str(model.parent), status="unmeasured", phase="pilot", cpu_quality_verified=False,
+               argv={"default":base, "threads4":base+["-t","4"]})
+    return out if a.mode=="plan" else live(a,out,helpers)
+
+
+def cpu_measure(folder, cmd, ctx):
+    import psutil
+    save(folder/"command.json",cmd)
+    idle_load = [psutil.cpu_percent(interval=1) for _ in range(3)]
+    before = dict(power=power(),load_pct=idle_load,available_mib=psutil.virtual_memory().available//2**20)
+    save(folder/"before.json",before)
+    require(before["power"] == ctx["power"] and max(idle_load)<=30 and before["available_mib"]>=3072,
+            "power, CPU load or available RAM unsuitable")
+    with (folder/"pg.json").open("xb") as out, (folder/"pg.log").open("xb") as err:
+        subprocess.run(cmd,cwd=ctx["cwd"],check=True,stdout=out,stderr=err,timeout=180)
+    save(folder/"end.json",dict(power=power(),available_mib=psutil.virtual_memory().available//2**20))
+
+
+def cpu_parse(folder, cmd, cfg, ctx, helpers):
+    require(load(folder/"command.json")==cmd,"command mismatch")
+    before=load(folder/"before.json")
+    require(before["power"]==ctx["power"]==load(folder/"end.json")["power"] and
+            max(before["load_pct"])<=30 and before["available_mib"]>=3072, "unsafe conditions")
+    p,n=ctx["pg"]
+    reps=int(cmd[cmd.index("-r")+1])
+    records=load(folder/"pg.json")
+    require(sorted((r["n_prompt"],r["n_gen"]) for r in records)==sorted([(p,0),(0,n),(p,n)]),
+            "missing or duplicate segment")
+    keys=("n_threads","n_batch","n_ubatch","n_gpu_layers","flash_attn")
+    params={k:records[0][k] for k in keys}
+    for r in records:
+        require(r["backends"]=="CPU" and not r["gpu_info"] and r["n_gpu_layers"] in (0,-1)
+                and r["cpu_info"].strip()==ctx["host"]["cpu"] and r["build_number"]==13361
+                and r["build_commit"]==SOURCES["course"][:9] and r["model_filename"]==cmd[2]
+                and r["model_type"].endswith("Q8_0") and not r.get("n_depth")
+                and all(params[k]==r[k] for k in keys), "wrong CPU build/backend/model/settings")
+        require(len(r["samples_ns"])==reps and all(0<v<math.inf for v in r["samples_ns"]), "sample count")
+    pg,=[r for r in records if r["n_prompt"] and r["n_gen"]]
+    x=[v/1e6 for v in pg["samples_ns"]]
+    result=dict(id=folder.name,config=cfg,ms=statistics.mean(x),samples=x,params=params,
+                sd=statistics.stdev(x) if reps>1 else None,mib=None,backend="CPU")
+    if reps==5:
+        split=helpers["parse"](records,p,n,False,{})
+        actual=helpers["parse"](records,p,n,True,{})
+        require(abs(actual["pg_ms"]-result["ms"])<0.00001,"PG mismatch")
+        pp,tg=split["pp_tps"],split["tg_tps"]
+        pred=1000*helpers["predict"](p,n,pp,tg)
+        result.update(pp_tps=pp,tg_tps=tg,predicted_ms=pred,ape_pct=abs(pred/result["ms"]-1)*100)
+    return result
+
+
+def cpu_screen(rows):
+    require([r["config"] for r in rows]==["default","threads4"] and
+            all(r["mib"] is None and 0<r["ms"]<math.inf for r in rows),"CPU evidence missing")
+    if rows[0]["params"]["n_threads"]==4:
+        return "default","same resolved threads"
+    if rows[0]["ms"]/rows[1]["ms"]>=1.01:
+        return "threads4","pending independent pairs"
+    return "default","ratio below 1.01"
 
 
 def live(a, plan, runner):
@@ -284,8 +370,11 @@ def live(a, plan, runner):
     root = (a.work/a.output).resolve()
     verify = a.mode == "verify"
     require(verify == bool(a.calibration), "--calibration only required for verify")
-    require(os.name == "nt", "Windows CUDA only")
-    here = machine(probe())
+    require(os.name == "nt", "Windows only")
+    cpu = plan.get("backend")=="CPU"
+    here = probe(True) if cpu else machine(probe())
+    parse = cpu_parse if cpu else parse_live
+    run = cpu_measure if cpu else measure
     ctx = dict(plan, host=here, power=power(), rule="ratio>=1.01 and 4/5 independent wins",
                warmup="llama-bench built-in per invocation", script_sha256=digest(Path(__file__)))
     ctx.pop("status")
@@ -302,6 +391,8 @@ def live(a, plan, runner):
     def screen(rows):
         for row in rows:
             validate_knob(row, rows[0]["params"])
+        if cpu:
+            return cpu_screen(rows)
         return decide(rows, a.budget, a.max_ppl, ctx["change_pct"], configs)
 
     if verify:
@@ -310,7 +401,7 @@ def live(a, plan, runner):
         require(source["mode"] == "calibrate" and source["context"] == ctx, "calibration context changed")
         old = load(prev/"result.json")
         require(old["plan_sha256"] == digest(prev/"plan.json"), "calibration plan changed")
-        prior = [parse_live(prev/rid, command(k, False), k, ctx, runner)
+        prior = [parse(prev/rid, command(k, False), k, ctx, runner)
                  for rid,k in zip(source["ids"],configs,strict=True)]
         require(old["rows"] == prior, "calibration changed")
         winner, why = screen(prior)
@@ -334,14 +425,14 @@ def live(a, plan, runner):
             folder = root/rid
             folder.mkdir()
             cmd = command(k, verify)
-            measure(folder, cmd, ctx)
-            row = parse_live(folder, cmd, k, ctx, runner)
+            run(folder, cmd, ctx)
+            row = parse(folder, cmd, k, ctx, runner)
             validate_knob(row, prior[0]["params"] if verify else (rows or [row])[0]["params"])
             rows.append(row)
             save(folder/"row.json", row)
         require(digest(Path(ctx["cwd"])/cmd[2]) == ctx["model_sha256"], "model changed")
         if verify:
-            result = paired(rows, winner, a.budget)
+            result = paired(rows, winner, a.budget, cpu)
         else:
             choice, why = screen(rows)
             result = dict(choice=choice, reason=why)
@@ -356,7 +447,7 @@ def live(a, plan, runner):
 def execute(a):
     require(a.work.is_dir(), "missing work directory")
     if a.mode == "probe":
-        return probe()
+        return probe(a.backend=="CPU")
     limits(a.budget, a.max_ppl)
     require(a.version == "b13361", "only b13361 is pinned")
     def locate(name):
@@ -389,6 +480,7 @@ def execute(a):
                strict_budget_mib=a.budget, max_ppl_pct=a.max_ppl, pg=[a.prompt, a.gen], reps=5,
                binary_sha256=env["env"]["sha256"])
     if a.mode == "replay":
+        require(a.backend=="CUDA","historical replay only covers CUDA")
         out.update(replay(scan/"raw", a, change, modules["scripts/runner.py"]))
         out["historical_M4_only"] = reference(m4, modules, quality)
     else:
@@ -396,6 +488,8 @@ def execute(a):
         require(change <= a.max_ppl, "Q8 exceeds quality limit")
         exe, model = locate(a.bench), locate(a.model)
         require(exe.name == "llama-bench.exe", "expected official Windows binary")
+        if a.backend=="CPU":
+            return cpu_plan(a,out,exe,model,code,modules)
         for path, h in out["binary_sha256"].items():
             require(digest(exe.parent/Path(path).name) == h, "unexpected binary or CUDA library")
         require(digest(model) == hashes["Q8_0"], "Q8 model mismatch")
@@ -422,7 +516,9 @@ def main():
     p.add_argument("--output")
     p.add_argument("--calibration")
     p.add_argument("--start", type=int)
-    p.add_argument("--backend", choices=["CUDA"], default="CUDA", help="live CPU unsupported")
+    p.add_argument("--backend", choices=["CUDA","CPU"], default="CUDA")
+    p.add_argument("--accept-supplement",action="store_true")
+    p.add_argument("--cpu-pin")
     a = p.parse_args()
     try:
         if a.mode == "replay":
